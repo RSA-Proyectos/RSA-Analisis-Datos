@@ -42,7 +42,13 @@ PATRON_ESTANDAR = re.compile(
     r"^([A-Za-z0-9\-]+)_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(_\d+)?\.([a-zA-Z0-9]+)$"
 )
 
+# Patrón para omitir carpetas de años/meses al buscar carpetas 'inbox' en modo rápido
+PATRON_CARPETA_PERIODO = re.compile(r"^\d{4}(?:-\d{2})?$")
+
 EXTENSIONES_IMAGEN = {".jpg", ".jpeg", ".png", ".bmp"}
+
+# Subcarpetas ignoradas por defecto durante el escaneo (procesamiento temporal, control de versiones, etc.)
+CARPETAS_EXCLUIDAS_DEFECTO = {"tmp", "temp", ".git", "__pycache__"}
 
 
 def limpiar_ruta_usuario(texto):
@@ -61,15 +67,19 @@ def obtener_lado(estacion):
 
 
 def inferir_estacion_desde_ruta(ruta_archivo, dir_raiz):
-    """Busca un segmento con formato de estación canónica en la ruta relativa."""
+    """Busca un segmento con formato de estación canónica en la ruta relativa o en dir_raiz."""
     try:
         rel = os.path.relpath(os.path.dirname(ruta_archivo), dir_raiz)
     except ValueError:
-        return None
+        rel = ""
 
     for parte in rel.replace("\\", "/").split("/"):
         if PATRON_ESTACION.match(parte):
             return parte.upper()
+
+    base_raiz = os.path.basename(os.path.abspath(dir_raiz))
+    if PATRON_ESTACION.match(base_raiz):
+        return base_raiz.upper()
     return None
 
 
@@ -264,12 +274,20 @@ def analizar_nombre_foto(nombre_archivo, estacion_forzada=None):
     return None
 
 
-def recolectar_archivos(dir_origen, recursivo=True):
-    """Retorna una lista ordenada de rutas absolutas de archivos en dir_origen."""
+def recolectar_archivos(dir_origen, recursivo=True, excluir_carpetas=None):
+    """
+    Retorna una lista ordenada de rutas absolutas de archivos en dir_origen,
+    omitiendo subcarpetas cuyo nombre figure en excluir_carpetas (insensible a mayúsculas).
+    """
+    excl = (
+        CARPETAS_EXCLUIDAS_DEFECTO
+        if excluir_carpetas is None
+        else {c.strip().lower() for c in excluir_carpetas if c.strip()}
+    )
     archivos = []
     if recursivo:
         for raiz, dirs, ficheros in os.walk(dir_origen):
-            dirs.sort()
+            dirs[:] = sorted(d for d in dirs if d.lower() not in excl)
             for nombre in sorted(ficheros):
                 archivos.append(os.path.join(raiz, nombre))
     else:
@@ -280,11 +298,52 @@ def recolectar_archivos(dir_origen, recursivo=True):
     return archivos
 
 
-def limpiar_carpetas_vacias(dir_raiz):
-    """Elimina subdirectorios que quedaron vacíos tras mover archivos (sin borrar dir_raiz)."""
+def recolectar_archivos_inbox(dir_origen, excluir_carpetas=None):
+    """
+    Localiza únicamente las subcarpetas 'inbox' bajo dir_origen sin recorrer
+    carpetas de años/meses (YYYY o YYYY-MM) ni carpetas excluidas.
+    Retorna: (archivos, carpetas_inbox)
+    """
+    excl = (
+        CARPETAS_EXCLUIDAS_DEFECTO
+        if excluir_carpetas is None
+        else {c.strip().lower() for c in excluir_carpetas if c.strip()}
+    )
+    carpetas_inbox = []
+
+    if os.path.basename(os.path.abspath(dir_origen)).lower() == "inbox":
+        carpetas_inbox.append(os.path.abspath(dir_origen))
+    else:
+        for raiz, dirs, _ in os.walk(dir_origen):
+            siguientes = []
+            for d in sorted(dirs):
+                d_low = d.lower()
+                if d_low == "inbox":
+                    carpetas_inbox.append(os.path.join(raiz, d))
+                elif d_low in excl or PATRON_CARPETA_PERIODO.match(d):
+                    continue
+                else:
+                    siguientes.append(d)
+            dirs[:] = siguientes
+
+    archivos = []
+    for carpeta in carpetas_inbox:
+        archivos.extend(recolectar_archivos(carpeta, recursivo=True, excluir_carpetas=excl))
+    return archivos, carpetas_inbox
+
+
+def limpiar_carpetas_vacias(dir_raiz, excluir_carpetas=None):
+    """Elimina subdirectorios que quedaron vacíos tras mover archivos (sin tocar dir_raiz ni excluidas)."""
+    excl = (
+        CARPETAS_EXCLUIDAS_DEFECTO
+        if excluir_carpetas is None
+        else {c.strip().lower() for c in excluir_carpetas if c.strip()}
+    )
     eliminadas = 0
     for raiz, dirs, ficheros in os.walk(dir_raiz, topdown=False):
         if son_misma_ruta(raiz, dir_raiz):
+            continue
+        if os.path.basename(raiz).lower() in excl:
             continue
         try:
             if not os.listdir(raiz):
@@ -305,24 +364,37 @@ def procesar_migracion(
     plano=False,
     dry_run=False,
     verbose=False,
+    excluir_carpetas=None,
 ):
     """Ejecuta la migración y organización de fotografías de coordinómetros."""
     dir_origen = os.path.abspath(dir_origen)
     dir_destino = os.path.abspath(dir_destino)
+    excl = (
+        CARPETAS_EXCLUIDAS_DEFECTO
+        if excluir_carpetas is None
+        else {c.strip().lower() for c in excluir_carpetas if c.strip()}
+    )
 
-    if modo == "arbol":
+    if modo in ("arbol", "inbox"):
         recursivo = True
+
+    etiquetas_modo = {
+        "inbox": "Solo carpetas inbox (uso recurrente)",
+        "arbol": "Árbol completo (lote)",
+        "carpeta": "Carpeta única",
+    }
 
     print("=" * 74)
     print("  MIGRACIÓN Y ORGANIZACIÓN DE FOTOS DE COORDINÓMETROS (RSA)")
     print("=" * 74)
-    print(f"  Modo alcance   : {'Árbol completo (lote)' if modo == 'arbol' else 'Carpeta única'}")
+    print(f"  Modo alcance   : {etiquetas_modo.get(modo, modo)}")
     if estacion:
         print(f"  Estación       : {estacion.upper()}")
     print(f"  Dir. Origen    : {dir_origen}")
     print(f"  Dir. Destino   : {dir_destino}")
     print(f"  Estructura     : {'Plana (sin subcarpetas)' if plano else '<LADO>/<ESTACION>/<AÑO>/<AÑO-MES>/'}")
     print(f"  Operación      : {'COPIAR (conserva origen)' if copiar else 'MOVER (reorganiza)'}")
+    print(f"  Excluidas      : {', '.join(sorted(excl)) if excl else '(ninguna)'}")
     print(f"  Ejecución      : {'SIMULACIÓN (--dry-run)' if dry_run else 'REAL'}")
     print("=" * 74)
 
@@ -334,7 +406,12 @@ def procesar_migracion(
         print("[ERROR] En modo carpeta única debe especificar --estacion (ej: DER-N2-X).", file=sys.stderr)
         return 1
 
-    archivos = recolectar_archivos(dir_origen, recursivo=recursivo)
+    carpetas_inbox = []
+    if modo == "inbox":
+        archivos, carpetas_inbox = recolectar_archivos_inbox(dir_origen, excluir_carpetas=excl)
+        print(f"[INFO] Carpetas 'inbox' detectadas     : {len(carpetas_inbox)}")
+    else:
+        archivos = recolectar_archivos(dir_origen, recursivo=recursivo, excluir_carpetas=excl)
     total_archivos = len(archivos)
     print(f"[INFO] Archivos encontrados para analizar: {total_archivos}")
 
@@ -427,7 +504,12 @@ def procesar_migracion(
 
     carpetas_limpiadas = 0
     if not dry_run and not copiar:
-        carpetas_limpiadas = limpiar_carpetas_vacias(dir_origen)
+        if modo == "inbox":
+            # Limpia solo subcarpetas vacías DENTRO de cada inbox, preservando la carpeta inbox raíz
+            for carpeta_inbox in carpetas_inbox:
+                carpetas_limpiadas += limpiar_carpetas_vacias(carpeta_inbox, excluir_carpetas=excl)
+        else:
+            carpetas_limpiadas = limpiar_carpetas_vacias(dir_origen, excluir_carpetas=excl)
 
     print("-" * 74)
     print("  RESUMEN DE MIGRACIÓN")
@@ -470,19 +552,20 @@ def ejecutar_interactivo():
     print("  ASISTENTE: MIGRAR Y ORGANIZAR FOTOS DE COORDINÓMETROS")
     print("=" * 74)
     print("  Modos disponibles:")
-    print("   1. Árbol completo (lote)  -> detecta <LADO>/<ESTACION> automáticamente")
-    print("   2. Carpeta única          -> una sola estación indicada manualmente")
+    print("   1. Solo carpetas inbox    -> procesa <LADO>/<ESTACION>/inbox/ (uso recurrente)")
+    print("   2. Árbol completo (lote)  -> escanea todo el árbol de fotos")
+    print("   3. Carpeta única          -> una sola estación indicada manualmente")
     print("   0. Volver al menú")
     print("-" * 74)
 
     elec_modo = input("Seleccione el modo [1]: ").strip() or "1"
     if elec_modo == "0":
         return 0
-    if elec_modo not in ("1", "2"):
+    if elec_modo not in ("1", "2", "3"):
         print("[ERROR] Opción no válida.")
         return 1
 
-    modo = "arbol" if elec_modo == "1" else "carpeta"
+    modo = {"1": "inbox", "2": "arbol", "3": "carpeta"}[elec_modo]
 
     origen = limpiar_ruta_usuario(
         input("\nRuta de la carpeta ORIGEN (puedes arrastrar la carpeta aquí):\n> ")
@@ -505,10 +588,11 @@ def ejecutar_interactivo():
     )
     destino = destino_raw if destino_raw else origen
 
+    op_defecto = "2" if (modo == "inbox" and son_misma_ruta(origen, destino)) else "1"
     print("\nTipo de operación:")
-    print("   1. Copiar (recomendado si el destino es otra carpeta; conserva origen intacto)")
-    print("   2. Mover  (reorganiza sin duplicar espacio)")
-    elec_op = input("Seleccione operación [1]: ").strip() or "1"
+    print("   1. Copiar (conserva origen intacto)")
+    print("   2. Mover  (reorganiza sin duplicar espacio; duplicados idénticos quedan en origen)")
+    elec_op = input(f"Seleccione operación [{op_defecto}]: ").strip() or op_defecto
     copiar = elec_op != "2"
 
     empaquetar_zip = _pedir_si_no(
@@ -573,9 +657,9 @@ def parse_arguments():
     )
     parser.add_argument(
         "--modo",
-        choices=("arbol", "carpeta"),
-        default="arbol",
-        help="Alcance: 'arbol' (lote, detecta estaciones de las carpetas) o 'carpeta' (requiere --estacion).",
+        choices=("inbox", "arbol", "carpeta"),
+        default="inbox",
+        help="Alcance: 'inbox' (solo carpetas inbox de cada estación), 'arbol' (todo el árbol) o 'carpeta' (requiere --estacion).",
     )
     parser.add_argument(
         "--estacion", "-e",
@@ -616,6 +700,12 @@ def parse_arguments():
         help="Al finalizar la migración, empaquetar las fotos organizadas en archivos <AÑO>/<AÑO-MES>.zip con verificación CRC-32.",
     )
     parser.add_argument(
+        "--excluir-carpetas",
+        type=str,
+        default=None,
+        help="Lista de nombres de subcarpetas a excluir separadas por coma (defecto: tmp,temp,.git,__pycache__).",
+    )
+    parser.add_argument(
         "--dry-run", "-n",
         action="store_true",
         help="Modo simulación: muestra el resumen sin alterar ningún archivo.",
@@ -641,6 +731,11 @@ def main():
 
     origen = limpiar_ruta_usuario(args.origen)
     destino = limpiar_ruta_usuario(args.destino) if args.destino else origen
+    excluir = (
+        [c.strip() for c in args.excluir_carpetas.split(",") if c.strip()]
+        if args.excluir_carpetas is not None
+        else None
+    )
 
     rc = procesar_migracion(
         dir_origen=origen,
@@ -652,6 +747,7 @@ def main():
         plano=args.plano,
         dry_run=args.dry_run,
         verbose=args.verbose,
+        excluir_carpetas=excluir,
     )
 
     if rc == 0 and args.empaquetar_zip:

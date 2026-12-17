@@ -66,9 +66,9 @@ if %errorlevel% neq 0 (
     echo Creando entorno virtual ligero desde envs/coordinometro/environment.yml...
     echo ====================================================
     if exist "envs\coordinometro\environment.yml" (
-        call "%MAMBA_EXE%" env create -f envs\coordinometro\environment.yml -y
+        call "%MAMBA_EXE%" env create -f envs\coordinometro\environment.yml --override-channels -c conda-forge -y
     ) else (
-        call "%MAMBA_EXE%" create -n rsa_coordinometro python=3.11 -y
+        call "%MAMBA_EXE%" create -n rsa_coordinometro --override-channels -c conda-forge python=3.11 pip -y
     )
     if !errorlevel! neq 0 (
         echo [ERROR] Error al crear el entorno virtual 'rsa_coordinometro'.
