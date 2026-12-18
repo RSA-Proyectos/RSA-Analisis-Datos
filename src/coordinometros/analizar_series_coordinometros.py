@@ -45,6 +45,7 @@ from coordinometros.diagnostico_visual import (  # noqa: E402
 )
 
 ORIGEN_DEFECTO = r"E:\Datos Presa Chanlud\Coordinometros\Fotos"
+SALIDA_DEFECTO = r"E:\Datos Presa Chanlud\Coordinometros\Resultados"
 DIAMETRO_CABLE_MM = 2.0
 CARPETAS_EXCLUIDAS = {"tmp", "temp", "inbox", ".git", "__pycache__", "resultados", "data analytics"}
 EXTENSIONES_IMG = {".jpg", ".jpeg", ".png"}
@@ -459,7 +460,11 @@ def asistente_interactivo() -> argparse.Namespace:
     if not origen:
         origen = ORIGEN_DEFECTO
 
-    salida_def = os.path.join(origen, "Resultados")
+    salida_def = (
+        SALIDA_DEFECTO
+        if os.path.normcase(os.path.normpath(origen)) == os.path.normcase(os.path.normpath(ORIGEN_DEFECTO))
+        else os.path.join(os.path.dirname(os.path.normpath(origen)), "Resultados")
+    )
     salida = input(f"Carpeta de salida para CSV [{salida_def}]: ").strip().strip('"')
     if not salida:
         salida = salida_def
@@ -498,7 +503,11 @@ def main() -> int:
             description="Analizador por lotes de series temporales de coordinómetros (Detector 1D)."
         )
         parser.add_argument("--origen", default=ORIGEN_DEFECTO, help="Carpeta raíz con <LADO>/<ESTACION>/<AÑO>/...")
-        parser.add_argument("--salida", default=None, help="Carpeta de salida para CSV (defecto: <origen>/Resultados).")
+        parser.add_argument(
+            "--salida",
+            default=None,
+            help=f"Carpeta de salida para CSV (defecto: {SALIDA_DEFECTO} o <padre_origen>/Resultados).",
+        )
         parser.add_argument("--estacion", default=None, help="Filtrar una estación (ej. IZQ-N1-X).")
         parser.add_argument("--anio", default=None, help="Filtrar un año (ej. 2022).")
         parser.add_argument(
@@ -522,7 +531,10 @@ def main() -> int:
         )
         args = parser.parse_args()
         if not args.salida:
-            args.salida = os.path.join(args.origen, "Resultados")
+            if os.path.normcase(os.path.normpath(args.origen)) == os.path.normcase(os.path.normpath(ORIGEN_DEFECTO)):
+                args.salida = SALIDA_DEFECTO
+            else:
+                args.salida = os.path.join(os.path.dirname(os.path.normpath(args.origen)), "Resultados")
 
     origen = os.path.abspath(args.origen)
     salida = os.path.abspath(args.salida)
