@@ -80,6 +80,14 @@ if %errorlevel% neq 0 (
     echo ====================================================
 )
 
+:: 2.5 Verificar dependencias de vision (numpy, cv2) en 'rsa_coordinometro'
+call "%MAMBA_EXE%" run -n rsa_coordinometro python -c "import numpy, cv2" >nul 2>nul
+if %errorlevel% neq 0 (
+    echo [INFO] Sincronizando dependencias de vision ^(numpy, opencv-python-headless^)...
+    call "%MAMBA_EXE%" install -n rsa_coordinometro --override-channels -c conda-forge numpy -y
+    call "%MAMBA_EXE%" run -n rsa_coordinometro pip install opencv-python-headless
+)
+
 echo Cargando Entorno Virtual 'rsa_coordinometro'...
 echo ====================================================
 
