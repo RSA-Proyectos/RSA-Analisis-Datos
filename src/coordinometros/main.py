@@ -46,6 +46,7 @@ def menu_principal():
         print(" 2. Empaquetar fotos en ZIP mensuales (empaquetar_fotos.py)")
         print(" 3. Analizar series temporales por estación (analizar_series_coordinometros.py)")
         print(" 4. Limpiar carpetas tmp/ de diagnóstico (limpiar_tmp_diagnostico.py)")
+        print(" 5. Visualizar series temporales en mm (visualizar_series_coordinometros.py)")
         print(" 0. Salir")
         print("====================================================")
 
@@ -59,6 +60,8 @@ def menu_principal():
             ejecutar_script("analizar_series_coordinometros.py")
         elif opcion == "4":
             ejecutar_script("limpiar_tmp_diagnostico.py")
+        elif opcion == "5":
+            ejecutar_script("visualizar_series_coordinometros.py")
         elif opcion == "0" or opcion.lower() == "q":
             print("\nSaliendo del sistema de análisis de coordinómetros. ¡Hasta luego!")
             break
