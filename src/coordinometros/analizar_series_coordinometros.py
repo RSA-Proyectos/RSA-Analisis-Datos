@@ -451,6 +451,158 @@ def _generar_diag_alertas_ancho(items_por_archivo: Dict[str, dict], filas: List[
     return generados
 
 
+def ejecutar_fusion_preprocesadas(
+    dir_preproc: str,
+    salida: str,
+    tol_ancho: float = 18.0,
+) -> int:
+    """
+    Fusiona mediciones OK obtenidas desde imágenes preprocesadas en los CSV
+    existentes de <salida>, sin modificar jamás las fotografías originales.
+    """
+    if not os.path.isdir(dir_preproc):
+        print(f"[ERROR] No existe la carpeta de preprocesadas: {dir_preproc}")
+        return 1
+
+    # Agrupar imágenes preprocesadas por (lado, estacion)
+    por_estacion: Dict[Tuple[str, str], List[str]] = {}
+    for root, dirs, files in os.walk(dir_preproc):
+        dirs[:] = sorted(dirs)
+        for fn in sorted(files):
+            if os.path.splitext(fn)[1].lower() not in EXTENSIONES_IMG:
+                continue
+            m = RE_ESTANDAR.match(fn)
+            if not m:
+                continue
+            est = m.group("est").upper()
+            lado = est[:3]
+            por_estacion.setdefault((lado, est), []).append(os.path.join(root, fn))
+
+    if not por_estacion:
+        print(f"[AVISO] No se encontraron fotografías estándar en: {dir_preproc}")
+        return 0
+
+    ruta_cal = os.path.join(salida, "calibracion_estaciones.json")
+    calibracion = _cargar_calibracion(ruta_cal)
+    ruta_resumen = os.path.join(salida, "resumen_estaciones.csv")
+    resumen_map: Dict[str, dict] = {}
+    if os.path.isfile(ruta_resumen):
+        with open(ruta_resumen, "r", encoding="utf-8", newline="") as f:
+            for r in csv.DictReader(f):
+                resumen_map[r["estacion"]] = r
+
+    print("============================================================")
+    print("  FUSIÓN DE MEDICIONES PREPROCESADAS EN CSV (RSA)")
+    print("============================================================")
+    print(f"Preprocesadas : {dir_preproc}")
+    print(f"Resultados    : {salida}\n")
+
+    for (lado, est), rutas in sorted(por_estacion.items()):
+        dir_est_out = os.path.join(salida, lado, est)
+        ruta_serie = os.path.join(dir_est_out, f"{est}_serie_completa.csv")
+        mapa_prev = _cargar_csv_existente(ruta_serie)
+        if not mapa_prev:
+            print(f"  [AVISO] No existe CSV previo para {est} ({ruta_serie}); omitida.")
+            continue
+
+        rescatadas = 0
+        siguen_inv = 0
+        for fp in rutas:
+            fn = os.path.basename(fp)
+            ts, anio = _extraer_timestamp(fn)
+            img_bgr = _leer_imagen_unicode(fp)
+            res = analizar_imagen_array(img_bgr, ruta_virtual=fp)
+            if res.estado != "OK":
+                siguen_inv += 1
+                continue
+
+            mapa_prev[fn] = {
+                "timestamp": ts,
+                "archivo": fn,
+                "anio": anio,
+                "estado": res.estado,
+                "modo": res.modo,
+                "x_izq": _fmt_float(res.x_izq, 2),
+                "x_der": _fmt_float(res.x_der, 2),
+                "x_centro_px": _fmt_float(res.x_centro, 2),
+                "ancho_px": _fmt_float(res.ancho_px, 2),
+                "pendiente_px_100": _fmt_float(res.pendiente_px_100, 2),
+                "sigma_borde_px": _fmt_float(res.sigma_borde_px, 2),
+                "filas_validas_pct": _fmt_float(res.filas_validas_pct, 1),
+                "contraste_rel": _fmt_float(res.contraste_rel, 3),
+                "motivo_rechazo": "rescatada_preproc",
+                "w0_tramo_px": "",
+                "alerta_ancho": "0",
+                "x_unificado_px": "",
+                "posicion_mm": "",
+                "desplazamiento_mm": "",
+            }
+            rescatadas += 1
+
+        filas_est = sorted(mapa_prev.values(), key=lambda r: (r.get("timestamp", ""), r.get("archivo", "")))
+        w0_fijo = None
+        if est in calibracion and isinstance(calibracion[est], dict):
+            w0_fijo = calibracion[est].get("w0_fijo_px")
+
+        filas_est, w0_med, _ = calibrar_serie_temporal(filas_est, w0_fijo=w0_fijo, tol_ancho_px=tol_ancho)
+
+        # Guardar serie completa y CSVs anuales actualizados
+        _escribir_csv(ruta_serie, filas_est, recalcular_desplazamiento_local=False)
+        por_anio: Dict[str, List[dict]] = {}
+        for r in filas_est:
+            y = r.get("anio") or (r.get("timestamp", "")[:4]) or "SIN_ANIO"
+            por_anio.setdefault(y, []).append(r)
+        for y, filas_y in sorted(por_anio.items()):
+            _escribir_csv(os.path.join(dir_est_out, f"{est}_{y}.csv"), filas_y, recalcular_desplazamiento_local=True)
+
+        n_tot = len(filas_est)
+        n_amb = sum(1 for r in filas_est if r["estado"] == "OK" and r["modo"] == "AMBOS")
+        n_uni = sum(1 for r in filas_est if r["estado"] == "OK" and r["modo"] in {"SOLO_IZQ", "SOLO_DER"})
+        n_ale = sum(1 for r in filas_est if r.get("alerta_ancho") == "1")
+        n_inv = sum(1 for r in filas_est if r["estado"] != "OK")
+        pct_ok = 100.0 * (n_amb + n_uni) / max(n_tot, 1)
+
+        resumen_map[est] = {
+            "lado": lado,
+            "estacion": est,
+            "total_fotos": n_tot,
+            "ok_ambos": n_amb,
+            "ok_uniborde": n_uni,
+            "alerta_ancho": n_ale,
+            "invalidas": n_inv,
+            "pct_validas": f"{pct_ok:.1f}",
+            "w0_mediana_px": _fmt_float(w0_med, 2),
+        }
+
+        print(
+            f"  [OK] {est}: +{rescatadas} rescatadas (siguen inv={siguen_inv}) -> "
+            f"AMBOS={n_amb} | UNIBORDE={n_uni} | ALERTA_W={n_ale} | INVALIDAS={n_inv} ({pct_ok:.1f}% válidas)"
+        )
+
+    # Actualizar resumen_estaciones.csv manteniendo todas las estaciones ordenadas
+    if resumen_map:
+        campos_res = [
+            "lado",
+            "estacion",
+            "total_fotos",
+            "ok_ambos",
+            "ok_uniborde",
+            "alerta_ancho",
+            "invalidas",
+            "pct_validas",
+            "w0_mediana_px",
+        ]
+        filas_res = sorted(resumen_map.values(), key=lambda r: (r["lado"], r["estacion"]))
+        with open(ruta_resumen, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=campos_res)
+            w.writeheader()
+            w.writerows(filas_res)
+        print(f"\n[OK] Resumen actualizado: {ruta_resumen}")
+
+    print("============================================================")
+    return 0
+
+
 def asistente_interactivo() -> argparse.Namespace:
     print("============================================================")
     print("  ANALIZADOR POR LOTES DE COORDINÓMETROS (DETECTOR 1D)")
@@ -529,12 +681,24 @@ def main() -> int:
             default=18.0,
             help="Tolerancia en px respecto a W0 para disparar alerta de ancho (defecto: 18.0).",
         )
+        parser.add_argument(
+            "--fusionar-preprocesadas",
+            default=None,
+            help="Carpeta con fotos preprocesadas para fusionar rescates OK en los CSV existentes sin tocar originales.",
+        )
         args = parser.parse_args()
         if not args.salida:
             if os.path.normcase(os.path.normpath(args.origen)) == os.path.normcase(os.path.normpath(ORIGEN_DEFECTO)):
                 args.salida = SALIDA_DEFECTO
             else:
                 args.salida = os.path.join(os.path.dirname(os.path.normpath(args.origen)), "Resultados")
+
+    if getattr(args, "fusionar_preprocesadas", None):
+        return ejecutar_fusion_preprocesadas(
+            dir_preproc=os.path.abspath(args.fusionar_preprocesadas),
+            salida=os.path.abspath(args.salida),
+            tol_ancho=args.tol_ancho,
+        )
 
     origen = os.path.abspath(args.origen)
     salida = os.path.abspath(args.salida)
