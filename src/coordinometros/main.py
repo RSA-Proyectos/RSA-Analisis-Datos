@@ -49,6 +49,7 @@ def menu_principal():
         print(" 5. Visualizar series temporales en mm (visualizar_series_coordinometros.py)")
         print(" 6. Preprocesar imágenes oscuras/opacas (preprocesar_imagenes.py)")
         print(" 7. Nivelar épocas con embalse y calibraciones (nivelar_series_coordinometros.py)")
+        print(" 8. Exportar entrega diaria para Ingeniería Civil (exportar_entrega_ingenieria.py)")
         print(" 0. Salir")
         print("====================================================")
 
@@ -68,6 +69,8 @@ def menu_principal():
             ejecutar_script("preprocesar_imagenes.py")
         elif opcion == "7":
             ejecutar_script("nivelar_series_coordinometros.py")
+        elif opcion == "8":
+            ejecutar_script("exportar_entrega_ingenieria.py")
         elif opcion == "0" or opcion.lower() == "q":
             print("\nSaliendo del sistema de análisis de coordinómetros. ¡Hasta luego!")
             break
