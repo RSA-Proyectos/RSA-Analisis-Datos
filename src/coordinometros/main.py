@@ -48,6 +48,7 @@ def menu_principal():
         print(" 4. Limpiar carpetas tmp/ de diagnóstico (limpiar_tmp_diagnostico.py)")
         print(" 5. Visualizar series temporales en mm (visualizar_series_coordinometros.py)")
         print(" 6. Preprocesar imágenes oscuras/opacas (preprocesar_imagenes.py)")
+        print(" 7. Nivelar épocas con embalse y calibraciones (nivelar_series_coordinometros.py)")
         print(" 0. Salir")
         print("====================================================")
 
@@ -65,6 +66,8 @@ def menu_principal():
             ejecutar_script("visualizar_series_coordinometros.py")
         elif opcion == "6":
             ejecutar_script("preprocesar_imagenes.py")
+        elif opcion == "7":
+            ejecutar_script("nivelar_series_coordinometros.py")
         elif opcion == "0" or opcion.lower() == "q":
             print("\nSaliendo del sistema de análisis de coordinómetros. ¡Hasta luego!")
             break

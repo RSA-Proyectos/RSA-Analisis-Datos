@@ -108,33 +108,66 @@ def descubrir_csv_estaciones(
     return encontrados
 
 
+def _cargar_eventos_estacion(dir_resultados: str, estacion: str) -> List[dict]:
+    """Carga eventos activos de mantenimiento para una estación desde eventos_mantenimiento.csv."""
+    ruta = os.path.join(dir_resultados, "eventos_mantenimiento.csv")
+    if not os.path.isfile(ruta):
+        return []
+    out: List[dict] = []
+    try:
+        with open(ruta, "r", encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                if (r.get("estacion") or "").strip().upper() == estacion.upper():
+                    if (r.get("metodo") or "").strip().upper() != "IGNORAR":
+                        out.append(r)
+    except Exception:
+        return []
+    return out
+
+
 def generar_grafica_estacion(
     estacion: str,
     ruta_csv: str,
     ruta_html_out: str,
     ventana_horas: float = 24.0,
     anio: Optional[str] = None,
+    eventos_est: Optional[List[dict]] = None,
 ) -> dict:
     """Lee el CSV de una estación y genera su HTML interactivo con Plotly WebGL."""
     ts_ambos, y_ambos, txt_ambos = [], [], []
     ts_uni, y_uni, txt_uni = [], [], []
     ts_alerta, y_alerta, txt_alerta = [], [], []
+    ts_crudo, y_crudo = [], []
     ts_todos_ok, y_todos_ok = [], []
 
+    ts_emb, val_emb = [], []
     ts_w, val_w, val_w0 = [], [], []
     total_filas = 0
     n_invalidas = 0
+    tiene_nivelado = False
 
-    with open(ruta_csv, "r", encoding="utf-8", newline="") as f:
-        for r in csv.DictReader(f):
+    with open(ruta_csv, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        campos = set(reader.fieldnames or [])
+        tiene_nivelado = "desplazamiento_nivelado_mm" in campos
+        for r in reader:
             total_filas += 1
             estado = r.get("estado", "")
             ts = r.get("timestamp", "")
+
+            emb = _parse_float(r.get("nivel_embalse_m", ""))
+            if emb is not None and ts:
+                ts_emb.append(ts)
+                val_emb.append(emb)
+
             if estado != "OK" or not ts:
                 n_invalidas += 1
                 continue
 
-            desp = _parse_float(r.get("desplazamiento_mm", ""))
+            desp_crudo = _parse_float(r.get("desplazamiento_mm", ""))
+            desp_niv = _parse_float(r.get("desplazamiento_nivelado_mm", "")) if tiene_nivelado else None
+            cal_niv = r.get("calidad_nivelacion", "")
+            ep_id = r.get("id_epoca", "")
             pos = _parse_float(r.get("posicion_mm", ""))
             w = _parse_float(r.get("ancho_px", ""))
             w0 = _parse_float(r.get("w0_tramo_px", ""))
@@ -143,12 +176,31 @@ def generar_grafica_estacion(
             archivo = r.get("archivo", "")
             sig = r.get("sigma_borde_px", "")
 
-            if desp is None:
+            if desp_crudo is not None:
+                ts_crudo.append(ts)
+                y_crudo.append(desp_crudo)
+
+            if w is not None:
+                ts_w.append(ts)
+                val_w.append(w)
+                val_w0.append(w0 if w0 is not None else np.nan)
+
+            # En modo nivelado, usar desplazamiento_nivelado_mm (omite OPTICA_SEVERA); si no, usar crudo
+            desp_plot = desp_niv if tiene_nivelado else desp_crudo
+            if desp_plot is None:
                 continue
 
+            extra_niv = (
+                f"Nivelado: {desp_niv:+.4f} mm (Época {ep_id}, {cal_niv})<br>"
+                f"Crudo: {desp_crudo:+.4f} mm<br>"
+                if (tiene_nivelado and desp_niv is not None and desp_crudo is not None)
+                else f"Desplazamiento: {desp_plot:+.4f} mm<br>"
+            )
+            extra_emb = f"Embalse: {emb:.2f} m<br>" if emb is not None else ""
             tooltip = (
                 f"<b>{ts.replace('T', ' ')}</b><br>"
-                f"Desplazamiento: {desp:+.4f} mm<br>"
+                f"{extra_niv}"
+                f"{extra_emb}"
                 f"Posición abs: {pos:.4f} mm<br>"
                 f"Modo: {modo} | Alerta W: {'SÍ' if alerta else 'NO'}<br>"
                 f"Ancho: {w if w is not None else '-'} px (W0={w0 if w0 is not None else '-'}) | σ={sig} px<br>"
@@ -157,40 +209,69 @@ def generar_grafica_estacion(
 
             if alerta:
                 ts_alerta.append(ts)
-                y_alerta.append(desp)
+                y_alerta.append(desp_plot)
                 txt_alerta.append(tooltip)
             elif modo == "AMBOS":
                 ts_ambos.append(ts)
-                y_ambos.append(desp)
+                y_ambos.append(desp_plot)
                 txt_ambos.append(tooltip)
             else:
                 ts_uni.append(ts)
-                y_uni.append(desp)
+                y_uni.append(desp_plot)
                 txt_uni.append(tooltip)
 
             ts_todos_ok.append(ts)
-            y_todos_ok.append(desp)
-
-            if w is not None:
-                ts_w.append(ts)
-                val_w.append(w)
-                val_w0.append(w0 if w0 is not None else np.nan)
+            y_todos_ok.append(desp_plot)
 
     ts_suav, y_suav = _media_movil_temporal(ts_todos_ok, y_todos_ok, ventana_horas=ventana_horas)
 
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.06,
-        row_heights=[0.72, 0.28],
-        subplot_titles=(
-            f"{estacion}{f' ({anio})' if anio else ''} — Desplazamiento 1D del Cable [mm]",
-            "Diagnóstico Óptico: Ancho medido [px] vs W0 de tramo [px]",
-        ),
-    )
+    tiene_embalse = len(ts_emb) > 0
+    if tiene_embalse:
+        fig = make_subplots(
+            rows=3,
+            cols=1,
+            shared_xaxes=True,
+            vertical_spacing=0.05,
+            row_heights=[0.56, 0.22, 0.22],
+            subplot_titles=(
+                f"{estacion}{f' ({anio})' if anio else ''} — Desplazamiento 1D {'Nivelado' if tiene_nivelado else 'del Cable'} [mm]",
+                "Nivel del Embalse Chanlud [m]",
+                "Diagnóstico Óptico: Ancho medido [px] vs W0 de tramo [px]",
+            ),
+        )
+        row_emb = 2
+        row_w = 3
+    else:
+        fig = make_subplots(
+            rows=2,
+            cols=1,
+            shared_xaxes=True,
+            vertical_spacing=0.06,
+            row_heights=[0.72, 0.28],
+            subplot_titles=(
+                f"{estacion}{f' ({anio})' if anio else ''} — Desplazamiento 1D {'Nivelado' if tiene_nivelado else 'del Cable'} [mm]",
+                "Diagnóstico Óptico: Ancho medido [px] vs W0 de tramo [px]",
+            ),
+        )
+        row_emb = None
+        row_w = 2
 
     # Subgráfico 1: Desplazamiento [mm]
+    if tiene_nivelado and ts_crudo:
+        fig.add_trace(
+            go.Scattergl(
+                x=ts_crudo,
+                y=y_crudo,
+                mode="lines",
+                name="Crudo Capa 1 (sin nivelar)",
+                line=dict(color="#cbd5e1", width=1.1),
+                visible="legendonly",
+                hovertemplate="<b>%{x}</b><br>Crudo: %{y:+.4f} mm<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+
     if ts_ambos:
         fig.add_trace(
             go.Scattergl(
@@ -250,7 +331,55 @@ def generar_grafica_estacion(
             col=1,
         )
 
-    # Subgráfico 2: Ancho [px] y W0
+    # Líneas verticales de eventos de mantenimiento / calibración / brechas HS
+    if eventos_est and ts_todos_ok:
+        ts_min, ts_max = ts_todos_ok[0], ts_todos_ok[-1]
+        for ev in eventos_est:
+            t_ev = ev.get("timestamp_despues", "")
+            if not t_ev or t_ev < ts_min or t_ev > ts_max:
+                continue
+            tipo = ev.get("tipo_evento", "")
+            metodo = ev.get("metodo", "")
+            off = ev.get("offset_tara_mm", "")
+            color_ev = "#10b981" if tipo == "CALIBRACION_CONFIRMADA" else ("#8b5cf6" if metodo == "HS_EMBALSE" else "#64748b")
+            fig.add_vline(
+                x=t_ev,
+                line_width=1.2,
+                line_dash="dot",
+                line_color=color_ev,
+                row=1,
+                col=1,
+            )
+            fig.add_annotation(
+                x=t_ev,
+                y=1.0,
+                yref="y domain",
+                text=f"{ev.get('id_evento', '').split('_')[-1]} ({metodo[:3]} {off})",
+                showarrow=False,
+                textangle=-90,
+                xanchor="left",
+                yanchor="top",
+                font=dict(size=9, color=color_ev),
+            )
+
+    # Subgráfico 2 (opcional): Nivel del embalse [m]
+    if tiene_embalse and row_emb is not None:
+        fig.add_trace(
+            go.Scattergl(
+                x=ts_emb,
+                y=val_emb,
+                mode="lines",
+                name="Nivel embalse [m]",
+                line=dict(color="#0284c7", width=1.6),
+                fill="tozeroy",
+                fillcolor="rgba(2, 132, 199, 0.12)",
+                hovertemplate="<b>%{x}</b><br>Embalse: %{y:.2f} m<extra></extra>",
+            ),
+            row=row_emb,
+            col=1,
+        )
+
+    # Subgráfico inferior: Ancho [px] y W0
     if ts_w:
         fig.add_trace(
             go.Scattergl(
@@ -261,7 +390,7 @@ def generar_grafica_estacion(
                 marker=dict(size=3, color="#64748b", opacity=0.55),
                 hovertemplate="<b>%{x}</b><br>Ancho: %{y:.1f} px<extra></extra>",
             ),
-            row=2,
+            row=row_w,
             col=1,
         )
         fig.add_trace(
@@ -273,7 +402,7 @@ def generar_grafica_estacion(
                 line=dict(color="#10b981", width=1.8, dash="dash"),
                 hovertemplate="<b>%{x}</b><br>W0 tramo: %{y:.1f} px<extra></extra>",
             ),
-            row=2,
+            row=row_w,
             col=1,
         )
 
@@ -294,8 +423,10 @@ def generar_grafica_estacion(
         ),
     )
     fig.update_yaxes(title_text="Desplazamiento [mm]", row=1, col=1)
-    fig.update_yaxes(title_text="Ancho [px]", row=2, col=1)
-    fig.update_xaxes(title_text="Fecha y hora", row=2, col=1)
+    if tiene_embalse and row_emb is not None:
+        fig.update_yaxes(title_text="Embalse [m]", row=row_emb, col=1)
+    fig.update_yaxes(title_text="Ancho [px]", row=row_w, col=1)
+    fig.update_xaxes(title_text="Fecha y hora", row=row_w, col=1)
 
     fig.write_html(
         ruta_html_out,
@@ -487,6 +618,7 @@ def main() -> int:
             ruta_html_out=ruta_html,
             ventana_horas=args.ventana_horas,
             anio=args.anio,
+            eventos_est=_cargar_eventos_estacion(origen, est),
         )
         metas.append(meta)
         print(

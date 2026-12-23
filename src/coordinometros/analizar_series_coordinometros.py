@@ -286,15 +286,21 @@ def calibrar_serie_temporal(
     filas: List[dict],
     w0_fijo: Optional[float] = None,
     tol_ancho_px: float = 18.0,
-    ventana_w0: int = 31,
+    ventana_w0: int = 61,
+    w_min_fisico: float = 190.0,
+    w_max_fisico: float = 265.0,
 ) -> Tuple[List[dict], Optional[float], List[int]]:
     """
-    Pasada 2 sobre la serie ordenada cronológicamente de una estación:
-      - Estima W0 por tramo estable (mediana móvil de fotos AMBOS limpias o w0_fijo).
+    Pasada 2 sobre la serie ordenada cronológicamente de una estación (Capa 1):
+      - Estima W0 por tramo estable (mediana móvil de fotos AMBOS limpias dentro de la
+        banda física [w_min_fisico, w_max_fisico] o w0_fijo), evitando que episodios
+        prolongados de desenfoque o sombra cilíndrica arrastren W0.
       - Detecta alertas de ancho (|W - W0| > tol_ancho_px) y rescata x_unificado_px
-        usando el borde consistente con las fotos vecinas.
+        comparando contra las fotos AMBOS sanas más cercanas (antes y después del
+        episodio, incluso si la degradación dura varios días).
       - Proyecta unibordes (SOLO_IZQ / SOLO_DER) con W0/2.
-      - Convierte a posicion_mm y desplazamiento_mm (diámetro cable = 2.0 mm).
+      - Convierte a posicion_mm (origen x=0) y desplazamiento_mm (referido a x_base_px
+        para eliminar el efecto brazo de palanca ante pequeñas variaciones de W0).
 
     Retorna (filas_calibradas, w0_mediana_global, indices_nuevas_alertas_ancho).
     """
@@ -302,16 +308,26 @@ def calibrar_serie_temporal(
     if n == 0:
         return filas, w0_fijo, []
 
-    # 1. Identificar fotos AMBOS limpias para estimar W0 por tramo
+    # 1. Identificar fotos AMBOS limpias dentro de la banda física de ancho
     idx_ambos_limpios = []
     anchos_limpios = []
+    idx_ambos_fallback = []
+    anchos_fallback = []
     for i, r in enumerate(filas):
         if r["estado"] == "OK" and r["modo"] == "AMBOS":
             w = _parsear_float(r["ancho_px"])
             sig = _parsear_float(r["sigma_borde_px"])
             if w is not None and (sig is None or sig <= 2.5):
-                idx_ambos_limpios.append(i)
-                anchos_limpios.append(w)
+                idx_ambos_fallback.append(i)
+                anchos_fallback.append(w)
+                if w_min_fisico <= w <= w_max_fisico:
+                    idx_ambos_limpios.append(i)
+                    anchos_limpios.append(w)
+
+    # Fallback defensivo si ninguna foto cae en la banda física nominal
+    if not idx_ambos_limpios and idx_ambos_fallback:
+        idx_ambos_limpios = idx_ambos_fallback
+        anchos_limpios = anchos_fallback
 
     w0_global: Optional[float] = w0_fijo
     if w0_global is None and anchos_limpios:
@@ -332,20 +348,45 @@ def calibrar_serie_temporal(
             else:
                 w0_por_fila[i] = w0_global
 
-    # Arreglos auxiliares de bordes válidos para desempate temporal en alertas de ancho
+    # Arreglos auxiliares de bordes válidos y fotos AMBOS sanas (sin alerta de ancho)
     xl_vals = [_parsear_float(r["x_izq"]) for r in filas]
     xr_vals = [_parsear_float(r["x_der"]) for r in filas]
 
-    def _mediana_vecina(arr: List[Optional[float]], i_ref: int, radio: int = 8) -> Optional[float]:
-        vec = [
-            arr[j]
-            for j in range(max(0, i_ref - radio), min(n, i_ref + radio + 1))
-            if j != i_ref and arr[j] is not None
-        ]
-        return float(np.median(vec)) if vec else None
+    idx_sanos_list: List[int] = []
+    xl_sanos_list: List[float] = []
+    xr_sanos_list: List[float] = []
+    for i, r in enumerate(filas):
+        if r["estado"] == "OK" and r["modo"] == "AMBOS":
+            w = _parsear_float(r["ancho_px"])
+            w0 = w0_por_fila[i]
+            if (
+                w is not None
+                and w0 is not None
+                and abs(w - w0) <= tol_ancho_px
+                and xl_vals[i] is not None
+                and xr_vals[i] is not None
+            ):
+                idx_sanos_list.append(i)
+                xl_sanos_list.append(xl_vals[i])
+                xr_sanos_list.append(xr_vals[i])
+
+    idx_sanos_arr = np.asarray(idx_sanos_list, dtype=np.int64)
+    xl_sanos_arr = np.asarray(xl_sanos_list, dtype=np.float64)
+    xr_sanos_arr = np.asarray(xr_sanos_list, dtype=np.float64)
+
+    def _mediana_vecina_sana(i_ref: int, k_lado: int = 5) -> Tuple[Optional[float], Optional[float]]:
+        """Mediana de x_izq y x_der en las fotos AMBOS sanas más cercanas antes y después."""
+        if idx_sanos_arr.size == 0:
+            return None, None
+        pos = int(np.searchsorted(idx_sanos_arr, i_ref))
+        k0 = max(0, pos - k_lado)
+        k1 = min(idx_sanos_arr.size, pos + k_lado)
+        if k1 <= k0:
+            return None, None
+        return float(np.median(xl_sanos_arr[k0:k1])), float(np.median(xr_sanos_arr[k0:k1]))
 
     indices_alerta_ancho: List[int] = []
-    pos_mm_base: Optional[float] = None
+    x_base_px: Optional[float] = None
 
     for i, r in enumerate(filas):
         w0 = w0_por_fila[i]
@@ -367,11 +408,10 @@ def calibrar_serie_temporal(
 
         if r["modo"] == "AMBOS":
             if w0 is not None and w is not None and abs(w - w0) > tol_ancho_px:
-                # Mecanismo 2: alerta de ancho -> elegir borde más coherente con vecinos
+                # Mecanismo 2: alerta de ancho -> elegir borde coherente con tramos sanos
                 r["alerta_ancho"] = "1"
                 indices_alerta_ancho.append(i)
-                med_l = _mediana_vecina(xl_vals, i)
-                med_r = _mediana_vecina(xr_vals, i)
+                med_l, med_r = _mediana_vecina_sana(i)
                 err_l = abs(xl - med_l) if (xl is not None and med_l is not None) else float("inf")
                 err_r = abs(xr - med_r) if (xr is not None and med_r is not None) else float("inf")
                 if err_r <= err_l and xr is not None:
@@ -390,11 +430,13 @@ def calibrar_serie_temporal(
         if x_unif is not None:
             r["x_unificado_px"] = _fmt_float(x_unif, 2)
             if w0 is not None and w0 > 0:
-                pos_mm = x_unif * (DIAMETRO_CABLE_MM / w0)
-                if pos_mm_base is None:
-                    pos_mm_base = pos_mm
+                escala = DIAMETRO_CABLE_MM / w0
+                pos_mm = x_unif * escala
+                if x_base_px is None:
+                    x_base_px = x_unif
+                desp_mm = (x_unif - x_base_px) * escala
                 r["posicion_mm"] = _fmt_float(pos_mm, 4)
-                r["desplazamiento_mm"] = _fmt_float(pos_mm - pos_mm_base, 4)
+                r["desplazamiento_mm"] = _fmt_float(desp_mm, 4)
 
     return filas, w0_global, indices_alerta_ancho
 
@@ -404,11 +446,18 @@ def _escribir_csv(ruta: str, filas: List[dict], recalcular_desplazamiento_local:
     filas_out = filas
     if recalcular_desplazamiento_local:
         filas_out = []
+        x_base_local: Optional[float] = None
         base_mm: Optional[float] = None
         for r in filas:
             rc = dict(r)
+            xu = _parsear_float(rc.get("x_unificado_px", ""))
+            w0 = _parsear_float(rc.get("w0_tramo_px", ""))
             pm = _parsear_float(rc.get("posicion_mm", ""))
-            if pm is not None:
+            if xu is not None and w0 is not None and w0 > 0:
+                if x_base_local is None:
+                    x_base_local = xu
+                rc["desplazamiento_mm"] = _fmt_float((xu - x_base_local) * (DIAMETRO_CABLE_MM / w0), 4)
+            elif pm is not None:
                 if base_mm is None:
                     base_mm = pm
                 rc["desplazamiento_mm"] = _fmt_float(pm - base_mm, 4)
@@ -603,6 +652,137 @@ def ejecutar_fusion_preprocesadas(
     return 0
 
 
+def ejecutar_recalibracion_csv(
+    salida: str,
+    filtro_estacion: Optional[str] = None,
+    tol_ancho: float = 18.0,
+) -> int:
+    """
+    Modo rápido (--recalibrar-csv): re-ejecuta únicamente la Pasada 2
+    (calibrar_serie_temporal) sobre los *_serie_completa.csv existentes en `salida`,
+    sin releer las fotografías ni los ZIPs originales.
+    """
+    if not os.path.isdir(salida):
+        print(f"[ERROR] No existe la carpeta de resultados: {salida}")
+        return 1
+
+    print("============================================================")
+    print("  RECALIBRACIÓN RÁPIDA DE SERIES TEMPORALES (PASADA 2)")
+    print("============================================================")
+    print(f"Carpeta CSV : {salida}")
+    if filtro_estacion:
+        print(f"Estación    : {filtro_estacion.upper()}")
+    print()
+
+    ruta_cal = os.path.join(salida, "calibracion_estaciones.json")
+    calibracion = _cargar_calibracion(ruta_cal)
+
+    ruta_resumen = os.path.join(salida, "resumen_estaciones.csv")
+    resumen_map: Dict[str, dict] = {}
+    if os.path.isfile(ruta_resumen):
+        try:
+            with open(ruta_resumen, "r", encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    if row.get("estacion"):
+                        resumen_map[row["estacion"]] = row
+        except Exception:
+            pass
+
+    t_ini = time.perf_counter()
+    encontradas = 0
+
+    for lado in ("DER", "IZQ"):
+        dir_lado = os.path.join(salida, lado)
+        if not os.path.isdir(dir_lado):
+            continue
+        for est in sorted(os.listdir(dir_lado)):
+            if filtro_estacion and est.upper() != filtro_estacion.upper():
+                continue
+            dir_est = os.path.join(dir_lado, est)
+            ruta_serie = os.path.join(dir_est, f"{est}_serie_completa.csv")
+            if not os.path.isfile(ruta_serie):
+                continue
+
+            encontradas += 1
+            prev_map = _cargar_csv_existente(ruta_serie)
+            filas_est = sorted(prev_map.values(), key=lambda r: (r.get("timestamp", ""), r.get("archivo", "")))
+
+            w0_fijo = None
+            if est in calibracion and isinstance(calibracion[est], dict):
+                w0_fijo = calibracion[est].get("w0_fijo_px")
+
+            filas_est, w0_med, _ = calibrar_serie_temporal(
+                filas_est,
+                w0_fijo=w0_fijo,
+                tol_ancho_px=tol_ancho,
+            )
+
+            cal_entry = calibracion.get(est, {}) if isinstance(calibracion.get(est), dict) else {}
+            cal_entry["w0_autodetectado_px"] = round(w0_med, 2) if w0_med is not None else None
+            cal_entry.setdefault("w0_fijo_px", None)
+            calibracion[est] = cal_entry
+
+            _escribir_csv(ruta_serie, filas_est, recalcular_desplazamiento_local=False)
+
+            por_anio: Dict[str, List[dict]] = {}
+            for r in filas_est:
+                y = r.get("anio") or (r.get("timestamp", "")[:4]) or "SIN_ANIO"
+                por_anio.setdefault(y, []).append(r)
+            for y, filas_y in sorted(por_anio.items()):
+                _escribir_csv(os.path.join(dir_est, f"{est}_{y}.csv"), filas_y, recalcular_desplazamiento_local=True)
+
+            n_tot = len(filas_est)
+            n_amb = sum(1 for r in filas_est if r["estado"] == "OK" and r["modo"] == "AMBOS")
+            n_uni = sum(1 for r in filas_est if r["estado"] == "OK" and r["modo"] in {"SOLO_IZQ", "SOLO_DER"})
+            n_ale = sum(1 for r in filas_est if r.get("alerta_ancho") == "1")
+            n_inv = sum(1 for r in filas_est if r["estado"] != "OK")
+            pct_ok = 100.0 * (n_amb + n_uni) / max(n_tot, 1)
+
+            resumen_map[est] = {
+                "lado": lado,
+                "estacion": est,
+                "total_fotos": n_tot,
+                "ok_ambos": n_amb,
+                "ok_uniborde": n_uni,
+                "alerta_ancho": n_ale,
+                "invalidas": n_inv,
+                "pct_validas": f"{pct_ok:.1f}",
+                "w0_mediana_px": _fmt_float(w0_med, 2),
+            }
+            print(
+                f"  [OK] {est:<9}: AMBOS={n_amb:>5} | UNIBORDE={n_uni:>4} | "
+                f"ALERTA_W={n_ale:>4} | INVALIDAS={n_inv:>4} ({pct_ok:5.1f}%) | W0={_fmt_float(w0_med, 2)} px"
+            )
+
+    if encontradas == 0:
+        print("[AVISO] No se encontraron archivos *_serie_completa.csv para recalibrar.")
+        return 0
+
+    _guardar_calibracion(ruta_cal, calibracion)
+    if resumen_map:
+        campos_res = [
+            "lado",
+            "estacion",
+            "total_fotos",
+            "ok_ambos",
+            "ok_uniborde",
+            "alerta_ancho",
+            "invalidas",
+            "pct_validas",
+            "w0_mediana_px",
+        ]
+        filas_res = sorted(resumen_map.values(), key=lambda r: (r["lado"], r["estacion"]))
+        with open(ruta_resumen, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=campos_res)
+            w.writeheader()
+            w.writerows(filas_res)
+
+    dt = time.perf_counter() - t_ini
+    print(f"\n[OK] Recalibración completada ({encontradas} estaciones) en {dt:.2f} s.")
+    print("============================================================")
+    return 0
+
+
 def asistente_interactivo() -> argparse.Namespace:
     print("============================================================")
     print("  ANALIZADOR POR LOTES DE COORDINÓMETROS (DETECTOR 1D)")
@@ -686,6 +866,11 @@ def main() -> int:
             default=None,
             help="Carpeta con fotos preprocesadas para fusionar rescates OK en los CSV existentes sin tocar originales.",
         )
+        parser.add_argument(
+            "--recalibrar-csv",
+            action="store_true",
+            help="Recalibrar únicamente la Pasada 2 (W0, alertas de ancho y mm) sobre los CSV existentes sin releer fotos.",
+        )
         args = parser.parse_args()
         if not args.salida:
             if os.path.normcase(os.path.normpath(args.origen)) == os.path.normcase(os.path.normpath(ORIGEN_DEFECTO)):
@@ -697,6 +882,13 @@ def main() -> int:
         return ejecutar_fusion_preprocesadas(
             dir_preproc=os.path.abspath(args.fusionar_preprocesadas),
             salida=os.path.abspath(args.salida),
+            tol_ancho=args.tol_ancho,
+        )
+
+    if getattr(args, "recalibrar_csv", False):
+        return ejecutar_recalibracion_csv(
+            salida=os.path.abspath(args.salida),
+            filtro_estacion=args.estacion,
             tol_ancho=args.tol_ancho,
         )
 
